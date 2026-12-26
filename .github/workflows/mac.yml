@@ -2,7 +2,7 @@ name: Build Zed Leftbar
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/mac.yml', 'layout.patch', 'customize.py', 'build.sh', 'package.sh']
+    paths: ['.github/workflows/mac.yml', 'layout.patch', 'customize.py', 'build.sh', 'compile.sh', 'package.sh']
   workflow_dispatch:
 permissions:
   contents: write
@@ -30,8 +30,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: Compile patched Zed and CLI
+      - name: Prepare source and third-party notices
         run: bash build.sh
+      - name: Compile patched Zed and CLI
+        run: bash compile.sh
       - name: Assemble and verify the app and disk image
         run: bash package.sh
       - name: Publish verified build and checksum

@@ -34,6 +34,15 @@ replace(install, 'Installed `zed`', 'Installed `zed-leftbar`')
 defaults = "assets/settings/default.json"
 replace(defaults, '"auto_update": true', '"auto_update": false')
 replace(defaults, '"base_keymap": "Zed"', '"base_keymap": "JetBrains"')
+# A fresh profile reads default.json before a user settings file exists.
+replace(defaults, '"vertical_panel_buttons": false', '"vertical_panel_buttons": true')
+replace(defaults, '"ui_font_size": 16', '"ui_font_size": 18')
+replace("crates/git_ui/src/git_graph.rs",
+        'assert!(!workspace::StatusBarSettings::get_global(cx).vertical_panel_buttons);',
+        'assert!(workspace::StatusBarSettings::get_global(cx).vertical_panel_buttons);')
+replace("crates/settings_content/src/workspace.rs",
+        '/// Default: false\n    pub vertical_panel_buttons:',
+        '/// Default: true\n    pub vertical_panel_buttons:')
 for field in ('"project_panel": {', '"git_panel": {'):
     replace(defaults, '"dock": "right"', '"dock": "left"', field)
     replace(defaults, '"folder_indicator": "icon"', '"folder_indicator": "both"', field)

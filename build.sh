@@ -22,12 +22,6 @@ echo "b6f84a64e8be177b7ae61251388cee50349cfb195acb493b37d036a2525f4dd0  $tools/a
 tar -xzf "$tools/about.tar.gz" -C "$tools"
 export PATH="$(dirname "$(find "$tools" -type f -name cargo-about -print -quit)"):$PATH"
 cargo about --version
-ALLOW_MISSING_LICENSES=1 script/generate-licenses
+script/generate-licenses
 test -s assets/licenses.md
-features=cli/no-bundled-uninstall
-if ! xcrun metal --version >/dev/null 2>&1 || ! xcrun --find metallib >/dev/null; then
-    features="$features,gpui_platform/runtime_shaders"
-fi
-df -h .
-cargo build --locked --release -p zed --bin zed -p cli --bin cli --features "$features"
 df -h .
