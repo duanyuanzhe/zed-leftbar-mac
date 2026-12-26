@@ -211,9 +211,18 @@ index ff17532..eff5ab2 100644
      ///
      /// Default: true
 diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
-index f5af877..7e82c1b 100644
+index f5af877..58a9129 100644
 --- a/crates/settings_ui/src/page_data.rs
 +++ b/crates/settings_ui/src/page_data.rs
+@@ -4171,7 +4171,7 @@ fn search_and_files_page() -> SettingsPage {
+ }
+ 
+ fn window_and_layout_page() -> SettingsPage {
+-    fn status_bar_section() -> [SettingsPageItem; 13] {
++    fn status_bar_section() -> [SettingsPageItem; 14] {
+         [
+             SettingsPageItem::SectionHeader("Status Bar"),
+             SettingsPageItem::SettingItem(SettingItem {
 @@ -4285,6 +4285,29 @@ fn window_and_layout_page() -> SettingsPage {
                  metadata: None,
                  files: USER,

@@ -1,5 +1,6 @@
 """Apply Apple Silicon build defaults to the pinned, patched Zed tree."""
 from pathlib import Path
+import re
 
 
 def replace(path, before, after, section=None):
@@ -53,3 +54,12 @@ keymap = "assets/keymaps/macos/jetbrains.json"
 replace(keymap, '"shift shift": "command_palette::Toggle",',
         '"shift shift": "file_finder::Toggle",\n      "cmd-9": "git_graph::Open",')
 replace(keymap, '"cmd-9": null, // Git History (bottom dock)', '"cmd-9": "git_graph::Open",')
+
+# Catch a stale fixed-size return type before compiling the dependency graph.
+page = Path("zed/crates/settings_ui/src/page_data.rs").read_text()
+section = page.split("fn status_bar_section()", 1)[1].split("\n    }", 1)[0]
+size = int(re.search(r"\[SettingsPageItem; (\d+)\]", section).group(1))
+count = len(re.findall(r"^            SettingsPageItem::", section, re.MULTILINE))
+if count != size:
+    raise ValueError(f"status_bar_section declares {size} entries but contains {count}")
+print(f"Checked {count} entries in status_bar_section")
