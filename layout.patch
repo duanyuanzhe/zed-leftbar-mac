@@ -1,0 +1,678 @@
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 6395cf2..7896b6a 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -2082,6 +2082,8 @@
+   },
+   // Status bar-related settings.
+   "status_bar": {
++    // Move left and bottom panel controls to a vertical toolbar on the left.
++    "vertical_panel_buttons": false,
+     // Whether to show the status bar.
+     "experimental.show": true,
+     // Whether to show the name of the active file in the status bar.
+diff --git a/crates/git_ui/src/git_graph.rs b/crates/git_ui/src/git_graph.rs
+index c4688b4..1905f9a 100644
+--- a/crates/git_ui/src/git_graph.rs
++++ b/crates/git_ui/src/git_graph.rs
+@@ -621,11 +621,11 @@ impl SplitState {
+     }
+ }
+ 
++pub use zed_actions::git_graph::Open;
++
+ actions!(
+     git_graph,
+     [
+-        /// Opens the Git Graph Tab.
+-        Open,
+         /// Focuses the search field.
+         FocusSearch,
+         /// Focuses the next git graph tab stop.
+@@ -1276,6 +1276,13 @@ pub fn open_or_reuse_graph(
+         workspace.activate_item(&existing, true, true, window, cx);
+         existing
+     } else {
++        let open_below = workspace::StatusBarSettings::get_global(cx).vertical_panel_buttons
++            && log_source == LogSource::All
++            && sha.is_none()
++            && workspace.panes().len() == 1
++            && workspace.active_pane().read(cx).items_len() > 0
++            && workspace.zoomed_item().is_none()
++            && !workspace.is_pane_maximized();
+         let workspace_handle = workspace.weak_handle();
+         let git_graph = cx.new(|cx| {
+             GitGraph::new(
+@@ -1287,7 +1294,20 @@ pub fn open_or_reuse_graph(
+                 cx,
+             )
+         });
+-        workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
++        if open_below {
++            let pane = workspace.split_pane_below(window, cx);
++            workspace.add_item(
++                pane,
++                Box::new(git_graph.clone()),
++                None,
++                false,
++                false,
++                window,
++                cx,
++            );
++        } else {
++            workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
++        }
+         git_graph
+     };
+ 
+@@ -8528,6 +8548,69 @@ mod tests {
+         );
+     }
+ 
++    #[gpui::test]
++    async fn test_vertical_panel_graph_splits_once_and_keeps_editor(cx: &mut TestAppContext) {
++        init_test(cx);
++        cx.update(|cx| {
++            assert!(!workspace::StatusBarSettings::get_global(cx).vertical_panel_buttons);
++            SettingsStore::update_global(cx, |store, cx| {
++                store.update_user_settings(cx, |settings| {
++                    settings
++                        .status_bar
++                        .get_or_insert_default()
++                        .vertical_panel_buttons = Some(true);
++                });
++            });
++        });
++
++        let fs = FakeFs::new(cx.executor());
++        let root = Path::new(util::path!("/project"));
++        fs.insert_tree(root, json!({ ".git": {}, "file.txt": "content" }))
++            .await;
++        let project = Project::test(fs, [root], cx).await;
++        cx.run_until_parked();
++        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
++            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
++        });
++        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
++        let editor = cx.new_window_entity(|window, cx| Editor::single_line(window, cx));
++        workspace.update_in(cx, |workspace, window, cx| {
++            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
++        });
++        cx.run_until_parked();
++        for attempt in 0..2 {
++            workspace.update_in(cx, |workspace, window, cx| {
++                let repository = project
++                    .read(cx)
++                    .active_repository(cx)
++                    .expect("test repository");
++                open_or_reuse_graph(
++                    workspace,
++                    repository.read(cx).id,
++                    project.read(cx).git_store().clone(),
++                    LogSource::All,
++                    None,
++                    window,
++                    cx,
++                );
++            });
++            cx.run_until_parked();
++            workspace.read_with(&*cx, |workspace, cx| {
++                assert_eq!(workspace.panes().len(), 2);
++                assert_eq!(workspace.items_of_type::<GitGraph>(cx).count(), 1);
++                assert_eq!(
++                    workspace.items_of_type::<Editor>(cx).next(),
++                    Some(editor.clone())
++                );
++                if attempt == 0 {
++                    assert_eq!(workspace.active_item_as::<Editor>(cx), Some(editor.clone()));
++                } else {
++                    assert!(workspace.active_item_as::<GitGraph>(cx).is_some());
++                }
++            });
++        }
++    }
++
+     #[gpui::test]
+     async fn test_open_at_commit_reuses_loaded_graph(cx: &mut TestAppContext) {
+         init_test(cx);
+diff --git a/crates/git_ui/src/git_panel.rs b/crates/git_ui/src/git_panel.rs
+index e486b3c..3e836f9 100644
+--- a/crates/git_ui/src/git_panel.rs
++++ b/crates/git_ui/src/git_panel.rs
+@@ -10435,9 +10435,16 @@ impl Panel for GitPanel {
+     }
+ 
+     fn icon(&self, _: &Window, cx: &App) -> Option<ui::IconName> {
+-        GitPanelSettings::get_global(cx)
+-            .button
+-            .then_some(ui::IconName::GitBranch)
++        let settings = GitPanelSettings::get_global(cx);
++        settings.button.then_some(
++            if settings.dock == DockPosition::Left
++                && workspace::StatusBarSettings::get_global(cx).vertical_panel_buttons
++            {
++                ui::IconName::GitCommit
++            } else {
++                ui::IconName::GitBranch
++            },
++        )
+     }
+ 
+     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
+index 2956f6e..1b2a156 100644
+--- a/crates/project_panel/src/project_panel.rs
++++ b/crates/project_panel/src/project_panel.rs
+@@ -8328,9 +8328,16 @@ impl Panel for ProjectPanel {
+     }
+ 
+     fn icon(&self, _: &Window, cx: &App) -> Option<IconName> {
+-        ProjectPanelSettings::get_global(cx)
+-            .button
+-            .then_some(IconName::FileTree)
++        let settings = ProjectPanelSettings::get_global(cx);
++        settings.button.then_some(
++            if settings.dock == DockSide::Left
++                && workspace::StatusBarSettings::get_global(cx).vertical_panel_buttons
++            {
++                IconName::Folder
++            } else {
++                IconName::FileTree
++            },
++        )
+     }
+ 
+     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
+diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
+index 04757dd..60bf437 100644
+--- a/crates/settings/src/vscode_import.rs
++++ b/crates/settings/src/vscode_import.rs
+@@ -839,6 +839,7 @@ impl VsCodeSettings {
+ 
+     fn status_bar_settings_content(&self) -> Option<StatusBarSettingsContent> {
+         skip_default(StatusBarSettingsContent {
++            vertical_panel_buttons: None,
+             show: self.read_bool("workbench.statusBar.visible"),
+             show_active_file: None,
+             active_language_button: None,
+diff --git a/crates/settings_content/src/workspace.rs b/crates/settings_content/src/workspace.rs
+index ff17532..eff5ab2 100644
+--- a/crates/settings_content/src/workspace.rs
++++ b/crates/settings_content/src/workspace.rs
+@@ -560,6 +560,10 @@ pub struct TabBarSettingsContent {
+ #[with_fallible_options]
+ #[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq, Eq)]
+ pub struct StatusBarSettingsContent {
++    /// Show left and bottom panel buttons on a vertical toolbar on the left.
++    ///
++    /// Default: false
++    pub vertical_panel_buttons: Option<bool>,
+     /// Whether to show the status bar.
+     ///
+     /// Default: true
+diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
+index f5af877..7e82c1b 100644
+--- a/crates/settings_ui/src/page_data.rs
++++ b/crates/settings_ui/src/page_data.rs
+@@ -4285,6 +4285,29 @@ fn window_and_layout_page() -> SettingsPage {
+                 metadata: None,
+                 files: USER,
+             }),
++            SettingsPageItem::SettingItem(SettingItem {
++                title: "Vertical Panel Buttons",
++                description: "Move left and bottom panel buttons to the left edge. In a single editor pane, open the Git graph below the current file.",
++                field: Box::new(SettingField {
++                    organization_override: None,
++                    json_path: Some("status_bar.vertical_panel_buttons"),
++                    pick: |settings_content| {
++                        settings_content
++                            .status_bar
++                            .as_ref()?
++                            .vertical_panel_buttons
++                            .as_ref()
++                    },
++                    write: |settings_content, value, _| {
++                        settings_content
++                            .status_bar
++                            .get_or_insert_default()
++                            .vertical_panel_buttons = value;
++                    },
++                }),
++                metadata: None,
++                files: USER,
++            }),
+             SettingsPageItem::SettingItem(SettingItem {
+                 title: "Pending Keystrokes Indicator",
+                 description: "Show an indicator while a multi-stroke key binding is pending. If the input has a timeout, a countdown is shown and hovering pauses it. Its binding preview popover is disabled when the which-key menu is enabled.",
+diff --git a/crates/workspace/src/dock.rs b/crates/workspace/src/dock.rs
+index aba52db..9ce2e08 100644
+--- a/crates/workspace/src/dock.rs
++++ b/crates/workspace/src/dock.rs
+@@ -1385,10 +1385,13 @@ impl Render for PanelButtons {
+         let active_index = dock.active_panel_index;
+         let is_open = dock.is_open;
+         let dock_position = dock.position;
+-
+-        let (menu_anchor, menu_attach) = match dock.position {
+-            DockPosition::Left => (Anchor::BottomLeft, Anchor::TopLeft),
+-            DockPosition::Bottom | DockPosition::Right => (Anchor::BottomRight, Anchor::TopRight),
++        let vertical = crate::StatusBarSettings::get_global(cx).vertical_panel_buttons
++            && dock_position != DockPosition::Right;
++        let (menu_anchor, menu_attach) = match (vertical, dock_position) {
++            (true, DockPosition::Left) => (Anchor::TopLeft, Anchor::TopRight),
++            (true, DockPosition::Bottom) => (Anchor::BottomLeft, Anchor::BottomRight),
++            (false, DockPosition::Left) => (Anchor::BottomLeft, Anchor::TopLeft),
++            _ => (Anchor::BottomRight, Anchor::TopRight),
+         };
+ 
+         let dock_entity = self.dock.clone();
+@@ -1527,6 +1530,13 @@ impl Render for PanelButtons {
+                             // tooltip when panel state changes (e.g., via keyboard shortcut)
+                             let button = IconButton::new((name, is_active_button as u64), icon)
+                                 .icon_size(IconSize::Small)
++                                .when(vertical, |button| {
++                                    button
++                                        .icon_size(IconSize::Medium)
++                                        .size(ButtonSize::Large)
++                                        .width(rems_from_px(32.))
++                                        .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
++                                })
+                                 .toggle_state(is_active_button)
+                                 .tab_index(0isize)
+                                 .aria_label(icon_tooltip)
+@@ -1555,6 +1565,13 @@ impl Render for PanelButtons {
+             })
+             .collect();
+ 
++        if vertical {
++            return v_flex()
++                .items_center()
++                .flex_shrink_0()
++                .gap_1()
++                .children(buttons);
++        }
+         if dock_position == DockPosition::Right {
+             buttons.reverse();
+         }
+diff --git a/crates/workspace/src/status_bar.rs b/crates/workspace/src/status_bar.rs
+index 3d95d1e..b015ff6 100644
+--- a/crates/workspace/src/status_bar.rs
++++ b/crates/workspace/src/status_bar.rs
+@@ -1,12 +1,12 @@
+ use crate::{
+-    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar,
+-    sidebar_side_context_menu,
++    ItemHandle, MultiWorkspace, Pane, SidebarSide, StatusBarSettings, ToggleWorkspaceSidebar,
++    dock::PanelButtons, sidebar_side_context_menu,
+ };
+ use gpui::{
+     Anchor, AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement,
+     ParentElement, Render, Role, SharedString, Styled, Subscription, WeakEntity, Window,
+ };
+-use settings::{SettingsContent, update_settings_file};
++use settings::{Settings, SettingsContent, update_settings_file};
+ use std::sync::Arc;
+ use theme::CLIENT_SIDE_DECORATION_ROUNDING;
+ use ui::{ContextMenu, Divider, IconPosition, Indicator, Tooltip, prelude::*, right_click_menu};
+@@ -97,11 +97,15 @@ impl SidebarStatus {
+ }
+ 
+ pub struct StatusBar {
++    left_buttons: Entity<PanelButtons>,
++    bottom_buttons: Entity<PanelButtons>,
++    right_buttons: Entity<PanelButtons>,
+     left_items: Vec<Box<dyn StatusItemViewHandle>>,
+     right_items: Vec<Box<dyn StatusItemViewHandle>>,
+     active_pane: Entity<Pane>,
+     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
+     focus_handle: FocusHandle,
++    pub(crate) tool_window_focus: FocusHandle,
+     _observe_active_pane: Subscription,
+ }
+ 
+@@ -128,24 +132,11 @@ impl Render for StatusBar {
+             .role(Role::Toolbar)
+             .aria_label("Status bar")
+             .tab_group()
+-            .on_key_down(
+-                cx.listener(|status_bar, event: &gpui::KeyDownEvent, window, cx| {
+-                    if event.keystroke.modifiers.modified() {
+-                        return;
+-                    }
+-                    match event.keystroke.key.as_str() {
+-                        "right" => {
+-                            status_bar.move_item_focus(true, window, cx);
+-                            cx.stop_propagation();
+-                        }
+-                        "left" => {
+-                            status_bar.move_item_focus(false, window, cx);
+-                            cx.stop_propagation();
+-                        }
+-                        _ => {}
+-                    }
+-                }),
+-            )
++            .on_key_down(Self::toolbar_navigation(
++                self.focus_handle.clone(),
++                "left",
++                "right",
++            ))
+             .w_full()
+             .justify_between()
+             .gap(DynamicSpacing::Base08.rems(cx))
+@@ -186,6 +177,67 @@ impl Render for StatusBar {
+ }
+ 
+ impl StatusBar {
++    pub(crate) fn render_tool_window_bar(
++        &self,
++        has_repository: bool,
++        cx: &App,
++    ) -> gpui::Stateful<Div> {
++        let colors = cx.theme().colors();
++        v_flex()
++            .id("tool-window-bar")
++            .track_focus(&self.tool_window_focus)
++            .on_key_down(Self::toolbar_navigation(
++                self.tool_window_focus.clone(),
++                "up",
++                "down",
++            ))
++            .role(Role::Toolbar)
++            .aria_label("Tool windows")
++            .tab_group()
++            .w(rems_from_px(40.))
++            .h_full()
++            .flex_shrink_0()
++            .overflow_y_scroll()
++            .items_center()
++            .justify_between()
++            .gap_2()
++            .py_1()
++            .bg(colors.panel_background)
++            .border_r_1()
++            .border_color(colors.border)
++            .child(self.left_buttons.clone())
++            .child(
++                v_flex()
++                    .items_center()
++                    .flex_shrink_0()
++                    .gap_1()
++                    .child(self.bottom_buttons.clone())
++                    .when(has_repository, |bar| {
++                        bar.child(
++                            IconButton::new("tool-window-git-graph", IconName::GitGraph)
++                                .size(ButtonSize::Large)
++                                .width(rems_from_px(32.))
++                                .icon_size(IconSize::Medium)
++                                .tab_index(0isize)
++                                .aria_label("Git Graph")
++                                .tooltip(|_, cx| {
++                                    Tooltip::for_action(
++                                        "Git Graph",
++                                        &zed_actions::git_graph::Open,
++                                        cx,
++                                    )
++                                })
++                                .on_click(|_, window, cx| {
++                                    window.dispatch_action(
++                                        Box::new(zed_actions::git_graph::Open),
++                                        cx,
++                                    );
++                                }),
++                        )
++                    }),
++            )
++    }
++
+     fn render_left_tools(
+         &self,
+         sidebar: &SidebarStatus,
+@@ -199,6 +251,10 @@ impl StatusBar {
+                 sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Left,
+                 |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
+             )
++            .when(
++                !StatusBarSettings::get_global(cx).vertical_panel_buttons,
++                |bar| bar.child(self.left_buttons.clone()),
++            )
+             .children(self.left_items.iter().enumerate().map(|(index, item)| {
+                 render_hideable_item("status-bar-left", index, item.as_ref(), cx)
+             }))
+@@ -222,6 +278,11 @@ impl StatusBar {
+                         render_hideable_item("status-bar-right", index, item.as_ref(), cx)
+                     }),
+             )
++            .when(
++                !StatusBarSettings::get_global(cx).vertical_panel_buttons,
++                |bar| bar.child(self.bottom_buttons.clone()),
++            )
++            .child(self.right_buttons.clone())
+             .when(
+                 sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Right,
+                 |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
+@@ -326,15 +387,22 @@ impl StatusBar {
+     pub fn new(
+         active_pane: &Entity<Pane>,
+         multi_workspace: Option<WeakEntity<MultiWorkspace>>,
++        left_buttons: Entity<PanelButtons>,
++        bottom_buttons: Entity<PanelButtons>,
++        right_buttons: Entity<PanelButtons>,
+         window: &mut Window,
+         cx: &mut Context<Self>,
+     ) -> Self {
+         let mut this = Self {
++            left_buttons,
++            bottom_buttons,
++            right_buttons,
+             left_items: Default::default(),
+             right_items: Default::default(),
+             active_pane: active_pane.clone(),
+             multi_workspace,
+             focus_handle: cx.focus_handle(),
++            tool_window_focus: cx.focus_handle(),
+             _observe_active_pane: cx.observe_in(active_pane, window, |this, _, window, cx| {
+                 this.update_active_pane_item(window, cx)
+             }),
+@@ -405,24 +473,31 @@ impl StatusBar {
+         }
+     }
+ 
+-    /// Moves focus between the interactive controls within the status bar in
+-    /// response to arrow keys. Navigation is clamped to the status bar so
+-    /// arrows move between items and stop at the ends (ARIA toolbar semantics);
+-    /// Tab is still used to leave the toolbar.
+-    fn move_item_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+-        let previous = window.focused(cx);
+-        if forward {
+-            window.focus_next(cx);
+-        } else {
+-            window.focus_prev(cx);
++    /// Clamp arrow navigation to the toolbar. Tab can still leave the group.
++    fn toolbar_navigation(
++        toolbar: FocusHandle,
++        backward: &'static str,
++        forward: &'static str,
++    ) -> impl Fn(&gpui::KeyDownEvent, &mut Window, &mut App) + 'static {
++        move |event, window, cx| {
++            if event.keystroke.modifiers.modified() {
++                return;
++            }
++            let previous = window.focused(cx);
++            match event.keystroke.key.as_str() {
++                key if key == forward => window.focus_next(cx),
++                key if key == backward => window.focus_prev(cx),
++                _ => return,
++            }
++            if !window
++                .focused(cx)
++                .is_some_and(|handle| toolbar.contains(&handle, window))
++                && let Some(previous) = previous
++            {
++                window.focus(&previous, cx);
++            }
++            cx.stop_propagation();
+         }
+-        let landed_in_status_bar = window
+-            .focused(cx)
+-            .is_some_and(|handle| self.focus_handle.contains(&handle, window));
+-        if !landed_in_status_bar && let Some(previous) = previous {
+-            window.focus(&previous, cx);
+-        }
+-        cx.notify();
+     }
+ }
+ 
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index 6159572..2ea7af9 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -2115,11 +2115,15 @@ impl Workspace {
+             .flatten()
+             .map(|mw| mw.downgrade());
+         let status_bar = cx.new(|cx| {
+-            let mut status_bar = StatusBar::new(&center_pane, multi_workspace.clone(), window, cx);
+-            status_bar.add_left_item(left_dock_buttons, window, cx);
+-            status_bar.add_right_item(right_dock_buttons, window, cx);
+-            status_bar.add_right_item(bottom_dock_buttons, window, cx);
+-            status_bar
++            StatusBar::new(
++                &center_pane,
++                multi_workspace.clone(),
++                left_dock_buttons,
++                bottom_dock_buttons,
++                right_dock_buttons,
++                window,
++                cx,
++            )
+         });
+ 
+         let session_id = app_state.session.read(cx).id().to_owned();
+@@ -6572,6 +6576,27 @@ impl Workspace {
+         new_pane
+     }
+ 
++    pub fn split_pane_below(
++        &mut self,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Entity<Pane> {
++        let upper = self.active_pane.clone();
++        let lower = self.split_pane(upper.clone(), SplitDirection::Down, window, cx);
++        // Leave most of the editor visible above a new auxiliary view.
++        if self.bounds.size.height > px(0.) {
++            self.center.resize(
++                &upper,
++                gpui::Axis::Vertical,
++                self.bounds.size.height * 0.2,
++                &self.bounds,
++            );
++        }
++        // Opening the auxiliary pane should not redirect the next file to it.
++        window.focus(&upper.focus_handle(cx), cx);
++        lower
++    }
++
+     pub fn split_and_move(
+         &mut self,
+         pane: Entity<Pane>,
+@@ -9227,6 +9252,11 @@ impl Workspace {
+             // its first control rather than the toolbar container.
+             parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
+         }
++        if StatusBarSettings::get_global(cx).vertical_panel_buttons {
++            parts.push(FocusablePart::toolbar(
++                self.status_bar.read(cx).tool_window_focus.clone(),
++            ));
++        }
+         parts.extend(dock_part(
+             &self.left_dock,
+             &self.region_focus_handles.left_dock,
+@@ -10295,6 +10325,26 @@ impl Render for Workspace {
+             .map(|(_, notification)| notification.entity_id())
+             .collect::<Vec<_>>();
+         let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
++        let tool_window_bar = StatusBarSettings::get_global(cx)
++            .vertical_panel_buttons
++            .then(|| {
++                self.status_bar.read(cx).render_tool_window_bar(
++                    self.project.read(cx).active_repository(cx).is_some(),
++                    cx,
++                )
++            });
++        let with_tool_window_bar = |body: Stateful<Div>| {
++            let Some(bar) = tool_window_bar else {
++                return body;
++            };
++            h_flex()
++                .id("workspace-with-tool-window-bar")
++                .w_full()
++                .min_h_0()
++                .flex_1()
++                .child(bar)
++                .child(body.min_w_0().h_full())
++        };
+ 
+         let pane_render_context = PaneRenderContext {
+             follower_states: &self.follower_states,
+@@ -10365,7 +10415,7 @@ impl Render for Workspace {
+                     .flex_1()
+                     .flex()
+                     .flex_col()
+-                    .child(
++                    .child(with_tool_window_bar(
+                         div()
+                             .id("workspace")
+                             .bg(colors.background)
+@@ -10750,7 +10800,7 @@ impl Render for Workspace {
+                                 })
+                             }))
+                             .children(self.render_notifications(window, cx)),
+-                    )
++                    ))
+                     .when(self.status_bar_visible(cx), |parent| {
+                         parent.child(self.status_bar.clone())
+                     })
+diff --git a/crates/workspace/src/workspace_settings.rs b/crates/workspace/src/workspace_settings.rs
+index 7bb4189..99e1609 100644
+--- a/crates/workspace/src/workspace_settings.rs
++++ b/crates/workspace/src/workspace_settings.rs
+@@ -217,6 +217,7 @@ impl Settings for TabBarSettings {
+ 
+ #[derive(Deserialize, RegisterSetting)]
+ pub struct StatusBarSettings {
++    pub vertical_panel_buttons: bool,
+     pub show: bool,
+     pub show_active_file: bool,
+     pub active_language_button: bool,
+@@ -230,6 +231,7 @@ impl Settings for StatusBarSettings {
+     fn from_settings(content: &settings::SettingsContent) -> Self {
+         let status_bar = content.status_bar.clone().unwrap();
+         StatusBarSettings {
++            vertical_panel_buttons: status_bar.vertical_panel_buttons.unwrap_or_default(),
+             show: status_bar.show.unwrap(),
+             show_active_file: status_bar.show_active_file.unwrap(),
+             active_language_button: status_bar.active_language_button.unwrap(),
+diff --git a/crates/zed_actions/src/lib.rs b/crates/zed_actions/src/lib.rs
+index 414aa32..287dfb2 100644
+--- a/crates/zed_actions/src/lib.rs
++++ b/crates/zed_actions/src/lib.rs
+@@ -993,6 +993,18 @@ pub mod notebook {
+     );
+ }
+ 
++pub mod git_graph {
++    use gpui::actions;
++
++    actions!(
++        git_graph,
++        [
++            /// Opens the Git Graph Tab.
++            Open,
++        ]
++    );
++}
++
+ pub mod git_panel {
+     use gpui::actions;
+ 

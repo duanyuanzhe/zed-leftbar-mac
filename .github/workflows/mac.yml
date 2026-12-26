@@ -1,0 +1,44 @@
+name: Build Zed Leftbar
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mac.yml', 'layout.patch', 'customize.py', 'build.sh', 'package.sh']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: leftbar-arm64
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 345
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_NET_RETRY: '5'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      ZED_RELEASE_CHANNEL: dev
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Compile patched Zed and CLI
+        run: bash build.sh
+      - name: Assemble and verify the app and disk image
+        run: bash package.sh
+      - name: Publish verified build and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.33.0-leftbar.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
+            --target "$GITHUB_SHA" --title "Zed Leftbar 1.33.0 · Apple Silicon" \
+            --notes "Unofficial build for Apple Silicon. Ad hoc signed, without Apple notarization. Uses a separate user profile and system Git. [Upstream source](https://github.com/zed-industries/zed/archive/3b41dc26161f439597e42a189131869c46775d8c.tar.gz) · [Patch and complete build instructions](https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA)." \
+            dist/Zed-Leftbar-arm64.dmg dist/Zed-Leftbar-arm64.dmg.sha256
